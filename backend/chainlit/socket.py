@@ -14,6 +14,7 @@ from chainlit.auth import (
 from chainlit.chat_context import chat_context
 from chainlit.config import ChainlitConfig, config
 from chainlit.context import init_ws_context
+from chainlit.context_budget import backfill_and_persist_token_counts
 from chainlit.data import get_data_layer
 from chainlit.logger import logger
 from chainlit.message import ErrorMessage, Message
@@ -229,6 +230,10 @@ async def connection_successful(sid):
                 {"interaction": "resume", "thread_id": thread.get("id")},
             )
             await config.code.on_chat_resume(thread)
+
+            # Older sessions have no cached token counts; estimate them once
+            # and write them back so future context budgeting never recomputes.
+            await backfill_and_persist_token_counts(thread.get("steps", []))
 
             for step in thread.get("steps", []):
                 if "message" in step["type"]:
