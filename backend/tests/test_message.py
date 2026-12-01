@@ -401,6 +401,51 @@ class TestMessage:
             assert msg.content == "test"
             ctx.emitter.stream_start.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_stream_token_after_send_is_dropped(self):
+        """Test that a token arriving after the stream is sealed is dropped."""
+        with mock_chainlit_context() as ctx:
+            msg = Message(content="")
+
+            with patch("chainlit.message.chat_context"):
+                with patch("chainlit.message.get_data_layer", return_value=None):
+                    with patch("chainlit.message.config") as mock_config:
+                        mock_config.code.author_rename = None
+
+                        await msg.stream_token("Hello")
+                        await msg.send()
+                        await msg.stream_token(" late")
+
+            assert msg.content == "Hello"
+            assert msg.streaming is False
+            ctx.emitter.stream_start.assert_called_once()
+            ctx.emitter.send_step.assert_called_once()
+            ctx.emitter.send_token.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_stream_tokens_are_serialized(self):
+        """Test that two writers to the same message queue their events."""
+        with mock_chainlit_context() as ctx:
+            msg = Message(content="")
+            emitted = []
+
+            async def slow_stream_start(step_dict):
+                await asyncio.sleep(0.01)
+                emitted.append("stream_start")
+
+            async def record_send_token(**kwargs):
+                emitted.append("send_token")
+
+            ctx.emitter.stream_start.side_effect = slow_stream_start
+            ctx.emitter.send_token.side_effect = record_send_token
+
+            await asyncio.gather(msg.stream_token("first"), msg.stream_token("second"))
+
+            assert msg.content == "firstsecond"
+            assert emitted == ["stream_start", "send_token"]
+            assert ctx.emitter.stream_start.call_args.args[0]["output"] == "first"
+            assert ctx.emitter.send_token.call_args.kwargs["token"] == "second"
+
 
 class TestErrorMessage:
     """Test suite for ErrorMessage class."""

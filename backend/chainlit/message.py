@@ -58,6 +58,12 @@ class MessageBase(ABC):
         if not getattr(self, "id", None):
             self.id = str(uuid.uuid4())
 
+        self._stream_lock = asyncio.Lock()
+        self._stream_generation = 0
+        self._sealed = False
+        self._sealed_generation: Optional[int] = None
+        self._sealed_content_length = 0
+
     @classmethod
     def from_dict(self, _dict: StepDict):
         type = _dict.get("type", "assistant_message")
@@ -103,23 +109,22 @@ class MessageBase(ABC):
         """
         Update a message already sent to the UI.
         """
+        async with self._stream_lock:
+            self._seal_stream()
 
-        if self.streaming:
-            self.streaming = False
+            step_dict = self.to_dict()
+            chat_context.add(self)
 
-        step_dict = self.to_dict()
-        chat_context.add(self)
+            data_layer = get_data_layer()
+            if data_layer:
+                try:
+                    asyncio.create_task(data_layer.update_step(step_dict))
+                except Exception as e:
+                    if self.fail_on_persist_error:
+                        raise e
+                    logger.error(f"Failed to persist message update: {e!s}")
 
-        data_layer = get_data_layer()
-        if data_layer:
-            try:
-                asyncio.create_task(data_layer.update_step(step_dict))
-            except Exception as e:
-                if self.fail_on_persist_error:
-                    raise e
-                logger.error(f"Failed to persist message update: {e!s}")
-
-        await context.emitter.update_step(step_dict)
+            await context.emitter.update_step(step_dict)
 
         return True
 
@@ -156,21 +161,42 @@ class MessageBase(ABC):
 
         return step_dict
 
-    async def send(self):
-        if not self.created_at:
-            self.created_at = utc_now()
-        if self.content is None:
-            self.content = ""
+    def _seal_stream(self) -> None:
+        """
+        Close the current stream so later tokens cannot reopen it.
 
-        if config.code.author_rename:
-            self.author = await config.code.author_rename(self.author)
-
-        if self.streaming:
+        An empty message that has never streamed is a placeholder. It stays
+        open so the documented `Message(content="").send()` followed by
+        `stream_token()` flow still works. Once content or a stream exists,
+        `send`/`update` seals the stream at the current generation and content.
+        """
+        if self._sealed:
             self.streaming = False
+            return
 
-        step_dict = await self._create()
-        chat_context.add(self)
-        await context.emitter.send_step(step_dict)
+        if not (self.streaming or self._stream_generation or self.content):
+            return
+
+        self.streaming = False
+        self._sealed = True
+        self._sealed_generation = self._stream_generation
+        self._sealed_content_length = len(self.content)
+
+    async def send(self):
+        async with self._stream_lock:
+            if not self.created_at:
+                self.created_at = utc_now()
+            if self.content is None:
+                self.content = ""
+
+            if config.code.author_rename:
+                self.author = await config.code.author_rename(self.author)
+
+            self._seal_stream()
+
+            step_dict = await self._create()
+            chat_context.add(self)
+            await context.emitter.send_step(step_dict)
 
         return self
 
@@ -182,21 +208,28 @@ class MessageBase(ABC):
         if not token:
             return
 
-        if is_sequence:
-            self.content = token
-        else:
-            self.content += token
+        async with self._stream_lock:
+            if self._sealed:
+                return
 
-        assert self.id
+            if is_sequence:
+                self.content = token
+            else:
+                self.content += token
 
-        if not self.streaming:
-            self.streaming = True
-            step_dict = self.to_dict()
-            await context.emitter.stream_start(step_dict)
-        else:
-            await context.emitter.send_token(
-                id=self.id, token=token, is_sequence=is_sequence
-            )
+            assert self.id
+
+            if not self.streaming:
+                self.streaming = True
+                self._stream_generation += 1
+                step_dict = self.to_dict()
+                await context.emitter.stream_start(step_dict)
+            else:
+                if not self._stream_generation:
+                    self._stream_generation = 1
+                await context.emitter.send_token(
+                    id=self.id, token=token, is_sequence=is_sequence
+                )
 
 
 class Message(MessageBase):
