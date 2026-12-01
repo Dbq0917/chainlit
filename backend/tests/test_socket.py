@@ -628,3 +628,60 @@ class TestConnectionSuccessfulIdempotency:
             await connection_successful("sid-1")
 
         assert on_chat_start.call_count == 1
+
+
+class TestResumeRebuildsContext:
+    """Resuming a thread must rebuild the chat context from the thread
+    instead of appending to a context left over on the same session.
+    """
+
+    @pytest.mark.asyncio
+    async def test_resume_replaces_existing_context(self, mock_session_factory):
+        from chainlit.chat_context import chat_contexts
+        from chainlit.context import context_var
+
+        session = mock_session_factory()
+        session.restored = False
+        session.has_first_interaction = False
+        session.thread_id_to_resume = "thread_123"
+
+        stale_message = Mock()
+        chat_contexts[session.id] = [stale_message]
+
+        thread = {
+            "id": "thread_123",
+            "steps": [
+                {"type": "user_message", "id": "msg_1", "createdAt": "now"},
+                {"type": "assistant_message", "id": "msg_2", "createdAt": "now"},
+                {"type": "step", "id": "step_1", "createdAt": "now"},
+            ],
+        }
+
+        mock_context = Mock()
+        mock_context.session = session
+        mock_context.emitter = AsyncMock()
+
+        mock_config = Mock()
+        mock_config.code.on_chat_start = None
+        mock_config.code.on_chat_resume = AsyncMock()
+
+        restored_messages = [Mock(), Mock()]
+
+        token = context_var.set(mock_context)
+        try:
+            with (
+                patch("chainlit.socket.init_ws_context", return_value=mock_context),
+                patch("chainlit.socket.config", mock_config),
+                patch("chainlit.socket.resume_thread", return_value=thread),
+                patch(
+                    "chainlit.socket.Message.from_dict",
+                    side_effect=restored_messages,
+                ),
+            ):
+                await connection_successful("sid-1")
+        finally:
+            context_var.reset(token)
+
+        assert stale_message not in chat_contexts[session.id]
+        assert chat_contexts[session.id] == restored_messages
+        chat_contexts.pop(session.id, None)

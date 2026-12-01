@@ -2,7 +2,7 @@ import asyncio
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
-from chainlit.chat_context import chat_context, chat_contexts
+from chainlit.chat_context import chat_context, chat_contexts, remove_session
 from chainlit.context import ChainlitContext, context_var
 
 
@@ -224,6 +224,44 @@ class TestChatContext:
 
             assert "session_123" in chat_contexts
             assert chat_contexts["session_123"] == []
+
+    def test_delete_removes_context_entry(self):
+        """Test delete removes the session entry from the module table."""
+        mock_session = Mock()
+        mock_session.id = "session_123"
+
+        mock_msg1 = Mock()
+        mock_msg2 = Mock()
+        chat_contexts["session_123"] = [mock_msg1, mock_msg2]
+
+        with mock_chainlit_context(session=mock_session):
+            chat_context.delete()
+
+            assert "session_123" not in chat_contexts
+            assert chat_contexts == {}
+
+    def test_delete_without_session(self):
+        """Test delete does nothing when no session exists."""
+        chat_contexts["session_123"] = [Mock()]
+
+        with mock_chainlit_context(session=None):
+            chat_context.delete()
+
+            assert "session_123" in chat_contexts
+
+    def test_remove_session_pops_entry(self):
+        """Test remove_session pops the entry for a given session id."""
+        chat_contexts["session_123"] = [Mock()]
+
+        remove_session("session_123")
+
+        assert "session_123" not in chat_contexts
+
+    def test_remove_session_unknown_id_is_safe(self):
+        """Test remove_session does not raise for an unknown session id."""
+        remove_session("missing_session")
+
+        assert chat_contexts == {}
 
     def test_to_openai_with_assistant_message(self):
         """Test to_openai converts assistant messages correctly."""

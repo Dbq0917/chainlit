@@ -230,6 +230,11 @@ async def connection_successful(sid):
             )
             await config.code.on_chat_resume(thread)
 
+            # Rebuild the context from the resumed thread instead of
+            # appending to whatever the session already holds (e.g. a
+            # context left over from a previous connection of the same
+            # session), which would otherwise accumulate duplicates.
+            chat_context.clear()
             for step in thread.get("steps", []):
                 if "message" in step["type"]:
                     chat_context.add(Message.from_dict(step))

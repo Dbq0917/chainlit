@@ -270,6 +270,9 @@ class HTTPSession(BaseSession):
         """Delete the session."""
         if self.files_dir.is_dir():
             shutil.rmtree(self.files_dir)
+        from chainlit.chat_context import remove_session
+
+        remove_session(self.id)
 
 
 ThreadQueue = Deque[tuple[Callable, object, tuple, Dict]]
@@ -427,6 +430,9 @@ class WebsocketSession(BaseSession):
             shutil.rmtree(self.files_dir)
         ws_sessions_sid.pop(self.socket_id, None)
         ws_sessions_id.pop(self.id, None)
+        from chainlit.chat_context import remove_session
+
+        remove_session(self.id)
 
         for mcp_session in list(self.mcp_sessions.values()):
             try:

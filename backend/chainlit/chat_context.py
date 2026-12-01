@@ -8,6 +8,16 @@ if TYPE_CHECKING:
 chat_contexts: Dict[str, List["Message"]] = {}
 
 
+def remove_session(session_id: str) -> None:
+    """Drop the whole chat context of a session.
+
+    Unlike :meth:`ChatContext.clear`, which keeps an empty entry, this removes
+    the key itself so the module-level dictionary does not grow without bound
+    across finished conversations.
+    """
+    chat_contexts.pop(session_id, None)
+
+
 class ChatContext:
     def get(self) -> List["Message"]:
         if not context.session:
@@ -47,6 +57,11 @@ class ChatContext:
     def clear(self) -> None:
         if context.session and context.session.id in chat_contexts:
             chat_contexts[context.session.id] = []
+
+    def delete(self) -> None:
+        """Remove the current session's context entry entirely."""
+        if context.session:
+            remove_session(context.session.id)
 
     def to_openai(self):
         messages = []

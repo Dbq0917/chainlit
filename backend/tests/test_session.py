@@ -1,3 +1,4 @@
+import asyncio
 import builtins
 import json
 import tempfile
@@ -364,6 +365,23 @@ class TestHTTPSession:
 
                 assert not session.files_dir.exists()
 
+    @pytest.mark.asyncio
+    async def test_http_session_delete_clears_chat_context(self):
+        """HTTPSession.delete must drop the session's chat context entry."""
+        from chainlit.chat_context import chat_contexts
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("chainlit.config.FILES_DIRECTORY", Path(tmpdir)):
+                session = HTTPSession(
+                    id="http_ctx_id",
+                    client_type="copilot",
+                )
+                chat_contexts["http_ctx_id"] = [Mock()]
+
+                await session.delete()
+
+                assert "http_ctx_id" not in chat_contexts
+
 
 class TestWebsocketSession:
     """Test suite for WebsocketSession class."""
@@ -466,6 +484,27 @@ class TestWebsocketSession:
                 assert not session.files_dir.exists()
                 assert ws_sessions_sid.get("socket_123") is None
                 assert ws_sessions_id.get("ws_id") is None
+
+    @pytest.mark.asyncio
+    async def test_websocket_session_delete_clears_chat_context(self):
+        """WebsocketSession.delete must drop the session's chat context entry."""
+        from chainlit.chat_context import chat_contexts
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("chainlit.config.FILES_DIRECTORY", Path(tmpdir)):
+                session = WebsocketSession(
+                    id="ws_ctx_id",
+                    socket_id="socket_ctx",
+                    emit=Mock(),
+                    emit_call=Mock(),
+                    user_env={},
+                    client_type="webapp",
+                )
+                chat_contexts["ws_ctx_id"] = [Mock(), Mock()]
+
+                await session.delete()
+
+                assert "ws_ctx_id" not in chat_contexts
 
     def test_websocket_session_get(self):
         """Test WebsocketSession.get class method."""
@@ -787,3 +826,112 @@ class TestMcpSession:
 
         assert stop.is_set()
         assert task.done()
+
+
+class TestSessionContextCleanup:
+    """Chat context must follow the conversation lifecycle: it stays while
+    the session is resumable within the timeout window and is reclaimed once
+    the session is actually deleted.
+    """
+
+    def _make_ws_session(self, tmpdir: str, session_id: str) -> WebsocketSession:
+        with patch("chainlit.config.FILES_DIRECTORY", Path(tmpdir)):
+            return WebsocketSession(
+                id=session_id,
+                socket_id=f"socket_{session_id}",
+                emit=Mock(),
+                emit_call=Mock(),
+                user_env={},
+                client_type="webapp",
+            )
+
+    @pytest.mark.asyncio
+    async def test_disconnect_timeout_clears_chat_context(self):
+        """After the session timeout elapses the chat context is removed."""
+        import chainlit.socket as socket_mod
+        from chainlit.chat_context import chat_contexts
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            session = self._make_ws_session(tmpdir, "ws_timeout_id")
+            chat_contexts["ws_timeout_id"] = [Mock(), Mock()]
+
+            mock_config = Mock()
+            mock_config.project.session_timeout = 0.01
+            mock_config.code.on_chat_end = None
+
+            with (
+                patch("chainlit.config.FILES_DIRECTORY", Path(tmpdir)),
+                patch("chainlit.socket.config", mock_config),
+                patch("chainlit.socket.init_ws_context"),
+                patch("chainlit.socket.persist_user_session", new=AsyncMock()),
+            ):
+                await socket_mod.disconnect("socket_ws_timeout_id")
+
+                # Still resumable within the timeout window.
+                assert "ws_timeout_id" in chat_contexts
+                assert WebsocketSession.get_by_id("ws_timeout_id") is session
+
+                await asyncio.sleep(0.05)
+
+                assert "ws_timeout_id" not in chat_contexts
+                assert WebsocketSession.get_by_id("ws_timeout_id") is None
+
+    @pytest.mark.asyncio
+    async def test_context_kept_within_timeout_window(self):
+        """Returning to the page before the timeout must not lose context."""
+        import chainlit.socket as socket_mod
+        from chainlit.chat_context import chat_contexts
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            session = self._make_ws_session(tmpdir, "ws_window_id")
+            chat_contexts["ws_window_id"] = [Mock()]
+
+            mock_config = Mock()
+            mock_config.project.session_timeout = 300
+            mock_config.code.on_chat_end = None
+
+            with (
+                patch("chainlit.config.FILES_DIRECTORY", Path(tmpdir)),
+                patch("chainlit.socket.config", mock_config),
+                patch("chainlit.socket.init_ws_context"),
+                patch("chainlit.socket.persist_user_session", new=AsyncMock()),
+            ):
+                with patch(
+                    "chainlit.socket.asyncio.ensure_future"
+                ) as mock_ensure_future:
+                    await socket_mod.disconnect("socket_ws_window_id")
+                    timeout_task = mock_ensure_future.call_args.args[0]
+
+                await asyncio.sleep(0.01)
+
+                assert "ws_window_id" in chat_contexts
+                assert WebsocketSession.get_by_id("ws_window_id") is session
+
+            # Cancel the deferred cleanup so it does not outlive the test loop.
+            timeout_task.close()
+            await session.delete()
+
+    @pytest.mark.asyncio
+    async def test_explicit_clear_drops_chat_context_immediately(self):
+        """clear_session followed by disconnect deletes the context at once."""
+        import chainlit.socket as socket_mod
+        from chainlit.chat_context import chat_contexts
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            session = self._make_ws_session(tmpdir, "ws_clear_id")
+            session.to_clear = True
+            chat_contexts["ws_clear_id"] = [Mock()]
+
+            mock_config = Mock()
+            mock_config.code.on_chat_end = None
+
+            with (
+                patch("chainlit.config.FILES_DIRECTORY", Path(tmpdir)),
+                patch("chainlit.socket.config", mock_config),
+                patch("chainlit.socket.init_ws_context"),
+                patch("chainlit.socket.persist_user_session", new=AsyncMock()),
+            ):
+                await socket_mod.disconnect("socket_ws_clear_id")
+
+            assert "ws_clear_id" not in chat_contexts
+            assert WebsocketSession.get_by_id("ws_clear_id") is None
