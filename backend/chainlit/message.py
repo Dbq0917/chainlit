@@ -12,6 +12,7 @@ from chainlit.chat_context import chat_context
 from chainlit.config import config
 from chainlit.context import context, local_steps
 from chainlit.data import get_data_layer
+from chainlit.data.utils import StepWriteQueue
 from chainlit.element import CustomElement, ElementBased
 from chainlit.logger import logger
 from chainlit.step import StepDict
@@ -97,6 +98,15 @@ class MessageBase(ABC):
 
         return _dict
 
+    def _get_write_queue(self, data_layer) -> StepWriteQueue:
+        write_queue = getattr(self, "_write_queue", None)
+        if write_queue is None or write_queue.data_layer is not data_layer:
+            write_queue = StepWriteQueue(
+                data_layer, on_persisted=lambda: setattr(self, "persisted", True)
+            )
+            self._write_queue = write_queue
+        return write_queue
+
     async def update(
         self,
     ):
@@ -113,7 +123,7 @@ class MessageBase(ABC):
         data_layer = get_data_layer()
         if data_layer:
             try:
-                asyncio.create_task(data_layer.update_step(step_dict))
+                self._get_write_queue(data_layer).update(step_dict)
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
@@ -132,7 +142,7 @@ class MessageBase(ABC):
         data_layer = get_data_layer()
         if data_layer:
             try:
-                asyncio.create_task(data_layer.delete_step(step_dict["id"]))
+                self._get_write_queue(data_layer).delete(step_dict["id"])
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
@@ -147,8 +157,7 @@ class MessageBase(ABC):
         data_layer = get_data_layer()
         if data_layer and not self.persisted:
             try:
-                asyncio.create_task(data_layer.create_step(step_dict))
-                self.persisted = True
+                self._get_write_queue(data_layer).create(step_dict)
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e

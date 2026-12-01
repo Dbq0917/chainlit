@@ -13,6 +13,7 @@ from literalai.observability.step import StepType, TrueStepType
 from chainlit.config import config
 from chainlit.context import CL_RUN_NAMES, context, local_steps
 from chainlit.data import get_data_layer
+from chainlit.data.utils import StepWriteQueue
 from chainlit.element import Element
 from chainlit.logger import logger
 from chainlit.types import FeedbackDict
@@ -240,6 +241,14 @@ class Step:
         self.streaming = False
         self.persisted = False
         self.fail_on_persist_error = False
+        self._write_queue: Optional[StepWriteQueue] = None
+
+    def _get_write_queue(self, data_layer) -> StepWriteQueue:
+        if self._write_queue is None or self._write_queue.data_layer is not data_layer:
+            self._write_queue = StepWriteQueue(
+                data_layer, on_persisted=lambda: setattr(self, "persisted", True)
+            )
+        return self._write_queue
 
     def _clean_content(self, content):
         """
@@ -342,7 +351,7 @@ class Step:
 
         if data_layer:
             try:
-                asyncio.create_task(data_layer.update_step(step_dict.copy()))
+                self._get_write_queue(data_layer).update(step_dict.copy())
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
@@ -367,7 +376,7 @@ class Step:
 
         if data_layer:
             try:
-                asyncio.create_task(data_layer.delete_step(self.id))
+                self._get_write_queue(data_layer).delete(self.id)
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
@@ -393,8 +402,7 @@ class Step:
 
         if data_layer:
             try:
-                asyncio.create_task(data_layer.create_step(step_dict.copy()))
-                self.persisted = True
+                self._get_write_queue(data_layer).create(step_dict.copy())
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e

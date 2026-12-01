@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import uuid
 from unittest.mock import AsyncMock, Mock, patch
@@ -614,3 +615,76 @@ class TestStepEdgeCases:
 
             test_step.fail_on_persist_error = True
             assert test_step.fail_on_persist_error is True
+
+
+@pytest.mark.asyncio
+class TestStepPersistenceQueue:
+    """Test suite for the per-step persistence write queue."""
+
+    async def test_step_send_then_update_persists_in_order(self, mock_chainlit_context):
+        """create_step lands before update_step when send() is immediately followed by update()."""
+        async with mock_chainlit_context as ctx:
+            writes = []
+            create_release = asyncio.Event()
+
+            mock_data_layer = AsyncMock()
+
+            async def create_step(step_dict):
+                writes.append("create")
+                await create_release.wait()
+
+            async def update_step(step_dict):
+                writes.append("update")
+
+            mock_data_layer.create_step.side_effect = create_step
+            mock_data_layer.update_step.side_effect = update_step
+
+            with patch("chainlit.step.get_data_layer", return_value=mock_data_layer):
+                test_step = Step(name="test_step")
+                await test_step.send()
+
+                # The UI push must not wait for persistence...
+                ctx.emitter.send_step.assert_called_once()
+                # ...and the persisted flag is only set once the create lands.
+                assert test_step.persisted is False
+
+                await test_step.update()
+                ctx.emitter.update_step.assert_called_once()
+
+                create_release.set()
+                await test_step._write_queue.wait()
+
+            assert writes == ["create", "update"]
+            assert test_step.persisted is True
+
+    async def test_step_update_recreates_after_failed_create(
+        self, mock_chainlit_context
+    ):
+        """A failed creation is retried before the next write so updates are not lost."""
+        async with mock_chainlit_context:
+            writes = []
+            attempts = 0
+
+            mock_data_layer = AsyncMock()
+
+            async def create_step(step_dict):
+                nonlocal attempts
+                attempts += 1
+                writes.append("create")
+                if attempts == 1:
+                    raise ConnectionError("database not ready")
+
+            async def update_step(step_dict):
+                writes.append("update")
+
+            mock_data_layer.create_step.side_effect = create_step
+            mock_data_layer.update_step.side_effect = update_step
+
+            with patch("chainlit.step.get_data_layer", return_value=mock_data_layer):
+                test_step = Step(name="test_step")
+                await test_step.send()
+                await test_step.update()
+                await test_step._write_queue.wait()
+
+            assert writes == ["create", "create", "update"]
+            assert test_step.persisted is True
